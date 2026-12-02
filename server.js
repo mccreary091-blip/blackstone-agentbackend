@@ -116,8 +116,9 @@ function isRateLimited(ip) {
 // Saves every lead to the Supabase "leads" table. Needs SUPABASE_URL and
 // SUPABASE_SECRET_KEY in Render. If they're missing or Supabase is down,
 // you still get the lead email, so nothing is lost.
-const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
-const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || '';
+// .trim() and the space-stripping guard against stray spaces or line breaks from copy-paste.
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/$/, '');
+const SUPABASE_KEY = (process.env.SUPABASE_SECRET_KEY || '').replace(/[^\x21-\x7e]/g, '');
 const supabaseReady = Boolean(SUPABASE_URL && SUPABASE_KEY);
 
 async function supabase(path, options = {}) {
@@ -128,7 +129,13 @@ async function supabase(path, options = {}) {
   };
   // Older "service_role" keys are JWTs and also need a Bearer header.
   if (SUPABASE_KEY.startsWith('eyJ')) headers.Authorization = `Bearer ${SUPABASE_KEY}`;
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, { ...options, headers });
+  let res;
+  try {
+    res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, { ...options, headers });
+  } catch (err) {
+    // Never let the secret key end up in logs or alert emails.
+    throw new Error(`Supabase request failed: ${String(err.message).split(SUPABASE_KEY).join('[hidden]')}`);
+  }
   const text = await res.text();
   if (!res.ok) throw new Error(`Supabase ${res.status}: ${text}`);
   return text ? JSON.parse(text) : null;
