@@ -112,15 +112,157 @@ function isRateLimited(ip) {
   return timestamps.length > RATE_LIMIT_MAX_REQUESTS;
 }
 
+// ---------- LEAD STORAGE (SUPABASE) ----------
+// Saves every lead to the Supabase "leads" table. Needs SUPABASE_URL and
+// SUPABASE_SECRET_KEY in Render. If they're missing or Supabase is down,
+// you still get the lead email, so nothing is lost.
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || '';
+const supabaseReady = Boolean(SUPABASE_URL && SUPABASE_KEY);
+
+async function supabase(path, options = {}) {
+  const headers = {
+    apikey: SUPABASE_KEY,
+    'Content-Type': 'application/json',
+    ...(options.headers || {})
+  };
+  // Older "service_role" keys are JWTs and also need a Bearer header.
+  if (SUPABASE_KEY.startsWith('eyJ')) headers.Authorization = `Bearer ${SUPABASE_KEY}`;
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, { ...options, headers });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Supabase ${res.status}: ${text}`);
+  return text ? JSON.parse(text) : null;
+}
+
+// Asks Claude to pull the lead details out of the conversation.
+async function extractLeadDetails(messages) {
+  const transcript = messages
+    .map((m) => `${m.role === 'user' ? 'Visitor' : 'Agent'}: ${m.content}`)
+    .join('\n');
+  const completion = await anthropic.messages.create({
+    model: 'claude-haiku-4-5-20251001',
+    max_tokens: 400,
+    system:
+      'You read website chat transcripts for BlackStone, an agency selling copywriting, AI chatbots, and lead qualifying agents. ' +
+      'Return ONLY a JSON object with these keys: name, business, need, budget_tier, score, summary. ' +
+      'Use null for anything the visitor did not say. budget_tier is one of "Starter", "Growth", "Full System", or null. ' +
+      'score is "hot" (ready to buy or book soon), "warm" (interested, still exploring), or "cold" (just browsing or poor fit). ' +
+      'summary is one or two plain sentences on who they are and what they want.',
+    messages: [{ role: 'user', content: transcript }]
+  });
+  const raw = completion.content
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text)
+    .join('');
+  const match = raw.match(/\{[\s\S]*\}/);
+  if (!match) throw new Error('Lead extraction returned no JSON');
+  const d = JSON.parse(match[0]);
+  const score = ['hot', 'warm', 'cold'].includes(d.score) ? d.score : null;
+  return {
+    name: d.name || null,
+    business: d.business || null,
+    need: d.need || null,
+    budget_tier: d.budget_tier || null,
+    score,
+    summary: d.summary || null
+  };
+}
+
+function leadEmailText(lead, email) {
+  return (
+    `Score: ${(lead.score || 'unscored').toUpperCase()}\n` +
+    `Name: ${lead.name || '(not given yet)'}\n` +
+    `Email: ${email}\n` +
+    `Business: ${lead.business || '(not given yet)'}\n` +
+    `Need: ${lead.need || '(not given yet)'}\n` +
+    `Budget tier: ${lead.budget_tier || '(not discussed)'}\n\n` +
+    `Summary: ${lead.summary || '(none)'}\n`
+  );
+}
+
+// Runs after the visitor gets their reply, so it never slows the chat down.
+// Saves or updates the lead, and emails you the first time a lead appears.
+async function processLead(messages, email) {
+  let lead;
+  try {
+    lead = await extractLeadDetails(messages);
+  } catch (err) {
+    console.error('Lead extraction failed:', err);
+    lead = { name: null, business: null, need: null, budget_tier: null, score: null, summary: null };
+  }
+
+  let alreadyNotified = false;
+  let saved = false;
+  if (supabaseReady) {
+    try {
+      const existing = await supabase(
+        `leads?email=eq.${encodeURIComponent(email)}&select=id,notified`
+      );
+      // Only overwrite fields Claude actually found, so later turns don't erase details.
+      const fields = Object.fromEntries(Object.entries(lead).filter(([, v]) => v !== null));
+      if (existing && existing.length) {
+        alreadyNotified = existing[0].notified;
+        await supabase(`leads?id=eq.${existing[0].id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ ...fields, conversation: messages, updated_at: new Date().toISOString() })
+        });
+      } else {
+        await supabase('leads', {
+          method: 'POST',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({ email, ...fields, conversation: messages })
+        });
+      }
+      saved = true;
+    } catch (err) {
+      console.error('Saving lead to Supabase failed:', err);
+      await sendAlert('Lead save failed', err, messages);
+    }
+  }
+
+  // If Supabase isn't available we can't tell whether we've emailed this lead
+  // before, so we email anyway: a duplicate beats a lost lead.
+  if (alreadyNotified) return;
+  try {
+    await transporter.sendMail({
+      from: process.env.GMAIL_USER,
+      to: OWNER_EMAIL,
+      subject: `New BlackStone Lead${lead.score ? ` (${lead.score.toUpperCase()})` : ''}: ${lead.name || email}`,
+      text: leadEmailText(lead, email) + (saved ? '\nSaved to your Supabase leads table.' : '\nNot saved to Supabase (check the alert email or Render logs).')
+    });
+    if (saved) {
+      await supabase(`leads?email=eq.${encodeURIComponent(email)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ notified: true })
+      });
+    }
+  } catch (mailErr) {
+    console.error('Lead email failed:', mailErr);
+    await sendAlert('Lead email failed', mailErr, messages);
+  }
+}
+
 // ---------- HEALTH CHECK ----------
 // UptimeRobot pings this every few minutes. Also keeps Render's free tier awake.
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', time: new Date().toISOString() });
+// It also touches Supabase, so the free project never pauses for inactivity.
+app.get('/health', async (req, res) => {
+  let database = 'not configured';
+  if (supabaseReady) {
+    try {
+      await supabase('leads?select=id&limit=1');
+      database = 'ok';
+    } catch (err) {
+      database = 'error';
+      console.error('Supabase health check failed:', err.message);
+      sendAlert('Supabase unreachable', err);
+    }
+  }
+  res.json({ status: 'ok', database, time: new Date().toISOString() });
 });
 
 // ---------- CHAT ----------
 app.post('/api/chat', async (req, res) => {
-  const { messages, leadInfo } = req.body || {};
+  const { messages } = req.body || {};
 
   try {
     const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
@@ -151,25 +293,20 @@ app.post('/api/chat', async (req, res) => {
       return res.json({ reply: FALLBACK_REPLY, bookingLink: BOOKING_LINK });
     }
 
-    // 2. Lead notification. If this email fails, the visitor still gets
-    //    their reply, and you get an alert so the lead isn't lost.
-    const fullText = messages.map((m) => m.content).join(' ');
+    // 2. Lead capture. Once the visitor has shared an email, save the lead to
+    //    Supabase and notify you. Runs in the background after the reply.
+    const fullText = messages
+      .filter((m) => m.role === 'user')
+      .map((m) => m.content)
+      .join(' ');
     const email = extractEmail(fullText);
 
     let bookingLink = null;
-    if (email && leadInfo && leadInfo.name && leadInfo.need) {
+    if (email) {
       bookingLink = BOOKING_LINK;
-      try {
-        await transporter.sendMail({
-          from: process.env.GMAIL_USER,
-          to: OWNER_EMAIL,
-          subject: 'New BlackStone Lead',
-          text: `Name: ${leadInfo.name}\nEmail: ${email}\nNeed: ${leadInfo.need}`
-        });
-      } catch (mailErr) {
-        console.error('Lead email failed:', mailErr);
-        await sendAlert('Lead email failed', mailErr, messages);
-      }
+      processLead(anthropicMessages, email.toLowerCase()).catch((err) =>
+        console.error('Lead processing crashed:', err)
+      );
     }
 
     res.json({ reply, bookingLink });
